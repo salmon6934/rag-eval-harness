@@ -1,0 +1,9 @@
+{
+  "type": "permission-rag",
+  "name": "permission-aware-rag-render",
+  "baseUrl": "https://permission-aware-rag.onrender.com",
+  "tokenEndpoint": "/demo/token",
+  "queryEndpoint": "/query",
+  "defaultMode": "hybrid",
+  "defaultLimit": 5
+}
