@@ -40,7 +40,7 @@ export class PermissionRagAdapter implements RagTargetAdapter {
     this.name = config.name;
   }
 
-  private async getToken(persona?: EvalPersona): Promise<string> {
+  private async getToken(persona?: EvalPersona, forceRefresh = false): Promise<string> {
     if (this.config.staticBearerToken) {
       return this.config.staticBearerToken;
     }
@@ -53,8 +53,12 @@ export class PermissionRagAdapter implements RagTargetAdapter {
     };
 
     const cacheKey = `${effectivePersona.tenant_id}:${effectivePersona.user_id}:${effectivePersona.roles.join(',')}:${effectivePersona.clearance}`;
-    const cached = this.tokenCache.get(cacheKey);
-    if (cached) return cached;
+    if (!forceRefresh) {
+      const cached = this.tokenCache.get(cacheKey);
+      if (cached) return cached;
+    } else {
+      this.tokenCache.delete(cacheKey);
+    }
 
     const baseUrl = this.config.baseUrl.replace(/\/$/, '');
     const res = await fetchWithRetry(
@@ -84,24 +88,30 @@ export class PermissionRagAdapter implements RagTargetAdapter {
   public async query(input: RagQueryInput): Promise<RagResponse> {
     const token = await this.getToken(input.persona);
     const baseUrl = this.config.baseUrl.replace(/\/$/, '');
+    const sendQuery = (bearer: string) =>
+      fetchWithRetry(
+        `${baseUrl}${this.config.queryEndpoint}`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${bearer}`,
+          },
+          body: JSON.stringify({
+            query: input.query,
+            limit: input.limit ?? this.config.defaultLimit,
+            mode: input.mode ?? this.config.defaultMode,
+          }),
+        },
+        45000
+      );
 
     const t0 = performance.now();
-    const res = await fetchWithRetry(
-      `${baseUrl}${this.config.queryEndpoint}`,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({
-          query: input.query,
-          limit: input.limit ?? this.config.defaultLimit,
-          mode: input.mode ?? this.config.defaultMode,
-        }),
-      },
-      45000
-    );
+    let res = await sendQuery(token);
+    if (res.status === 401 && !this.config.staticBearerToken) {
+      const refreshedToken = await this.getToken(input.persona, true);
+      res = await sendQuery(refreshedToken);
+    }
     const latencyMs = performance.now() - t0;
 
     const raw = (await res.json().catch(() => ({}))) as {
@@ -110,6 +120,10 @@ export class PermissionRagAdapter implements RagTargetAdapter {
       citations?: CitationPayload[];
       message?: string;
     };
+
+    if (res.status >= 500) {
+      throw new Error(`RAG query failed (HTTP ${res.status}): ${raw.message ?? 'Upstream server error'}`);
+    }
 
     const contexts: RetrievedContext[] = Array.isArray(raw.citations)
       ? raw.citations.map((c) => ({

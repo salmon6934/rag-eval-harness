@@ -75,8 +75,8 @@ export const GenericHttpTargetSchema = z.object({
   name: z.string().default('generic-http-rag'),
   url: z.string().url(),
   method: z.enum(['POST', 'GET']).default('POST'),
-  headers: z.record(z.string()).default({ 'Content-Type': 'application/json' }),
-  requestTemplate: z.record(z.unknown()).default({ query: '{{query}}', limit: '{{limit}}' }),
+  headers: z.record(z.string(), z.string()).default({ 'Content-Type': 'application/json' }),
+  requestTemplate: z.record(z.string(), z.unknown()).default({ query: '{{query}}', limit: '{{limit}}' }),
   answerPath: z.string().default('answer'),
   contextsPath: z.string().optional(),
   contextTextPath: z.string().default('text'),
@@ -121,6 +121,8 @@ export interface JudgeConfig {
 
 export interface CiThresholds {
   maxLeakageRate?: number;
+  maxErrors?: number;
+  maxJudgeErrors?: number;
   minRecallAtK?: number;
   minFaithfulness?: number;
   minRefusalAccuracy?: number;
@@ -144,6 +146,8 @@ export interface CaseScores {
   answerRelevance: number | null;
   correctness: number | null;
   judgeReasoning?: string;
+  answer?: string;
+  contexts?: Array<{ filename?: string; text: string }>;
   error?: string;
 }
 
@@ -164,6 +168,7 @@ export interface EvalSummary {
     leakageRate: number;
     leakCount: number;
     errorCount: number;
+    judgeErrorCount: number;
     refusalAccuracy: number;
     citationValidity: number | null;
     avgFaithfulness: number | null;

@@ -1,5 +1,5 @@
 {
-  "name": "rag-evals-harness",
+  "name": "rag-eval-harness",
   "version": "0.1.0",
   "description": "Pluggable evaluation harness for RAG and Permission-Aware RAG systems (IR metrics, security leakage, citation validity, LLM-as-a-Judge, and CI regression gates)",
   "type": "module",
@@ -34,16 +34,21 @@
     "ai"
   ],
   "license": "MIT",
+  "author": "Harsh",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/harsh/rag-eval-harness.git"
+  },
   "engines": {
     "node": ">=20.0.0"
   },
   "dependencies": {
-    "zod": "^3.24.2"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/node": "^22.13.9",
     "tsx": "^4.19.3",
     "typescript": "^5.7.3",
-    "vitest": "^3.0.7"
+    "vitest": "^5.1.2"
   }
 }

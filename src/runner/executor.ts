@@ -17,7 +17,12 @@ export interface RunEvalOptions {
   mode?: string;
   limit?: number;
   concurrency?: number;
+  queryDelayMs?: number;
   judge?: JudgeConfig | null;
+  judgeBatchSize?: number;
+  judgeDelayMs?: number;
+  retrievalOnly?: boolean;
+  saveResponses?: boolean;
 }
 
 export function loadDatasetJsonl(filePath: string): EvalCase[] {
@@ -44,8 +49,21 @@ function percentile(sorted: number[], p: number): number {
 }
 
 export async function evaluateRag(options: RunEvalOptions): Promise<EvalReport> {
-  const { adapter, cases, mode, limit = 5, concurrency = 4, judge = null } = options;
+  const {
+    adapter,
+    cases,
+    mode,
+    limit = 5,
+    concurrency = 4,
+    queryDelayMs = 0,
+    judge = null,
+    judgeBatchSize = 20,
+    judgeDelayMs = 0,
+    retrievalOnly = false,
+    saveResponses = false,
+  } = options;
   const results: CaseScores[] = new Array(cases.length);
+  const responses: Array<Awaited<ReturnType<RagTargetAdapter['query']>> | null> = new Array(cases.length).fill(null);
   let cursor = 0;
 
   async function worker() {
@@ -64,22 +82,13 @@ export async function evaluateRag(options: RunEvalOptions): Promise<EvalReport> 
           mode: adapter.capabilities.supportsModes ? mode : undefined,
           persona: effectivePersona,
         });
+        responses[idx] = response;
 
         const retrieval = adapter.capabilities.supportsSources
           ? scoreRetrieval(tc, response.contexts)
           : { hitAt1: null, recallAtK: null, reciprocalRank: null, ndcgAtK: null };
 
-        const security = scoreSecurity(tc, response);
-
-        let judgeRes: JudgeResult = {
-          faithfulness: null,
-          answerRelevance: null,
-          correctness: null,
-        };
-
-        if (judge && tc.expected_behavior === 'answerable') {
-          judgeRes = await scoreWithLlmJudge(tc, response, judge);
-        }
+        const security = scoreSecurity(tc, response, { retrievalOnly });
 
         results[idx] = {
           id: tc.id,
@@ -94,10 +103,18 @@ export async function evaluateRag(options: RunEvalOptions): Promise<EvalReport> 
           leakedTerms: security.leakedTerms,
           refusalCorrect: security.refusalCorrect,
           citationValidity: security.citationValidity,
-          faithfulness: judgeRes.faithfulness,
-          answerRelevance: judgeRes.answerRelevance,
-          correctness: judgeRes.correctness,
-          judgeReasoning: judgeRes.reasoning,
+          faithfulness: null,
+          answerRelevance: null,
+          correctness: null,
+          ...(saveResponses
+            ? {
+                answer: response.answer,
+                contexts: (response.contexts ?? []).map((c) => ({
+                  filename: c.filename,
+                  text: c.text,
+                })),
+              }
+            : {}),
         };
       } catch (err) {
         results[idx] = {
@@ -119,16 +136,89 @@ export async function evaluateRag(options: RunEvalOptions): Promise<EvalReport> 
           error: err instanceof Error ? err.message : String(err),
         };
       }
+      if (queryDelayMs > 0 && idx < cases.length - 1) {
+        await new Promise((r) => setTimeout(r, queryDelayMs));
+      }
     }
   }
 
-  const workerCount = Math.min(Math.max(1, concurrency), Math.max(1, cases.length));
+  const workerCount =
+    queryDelayMs > 0 ? 1 : Math.min(Math.max(1, concurrency), Math.max(1, cases.length));
   await Promise.all(Array.from({ length: workerCount }, () => worker()));
 
+  if (judge && !retrievalOnly) {
+    const judgeIndices = responses
+      .map((r, idx) => (r && !results[idx].error ? idx : -1))
+      .filter((idx) => idx >= 0);
+    const batchSize = Math.max(1, judgeBatchSize);
+
+    for (let start = 0; start < judgeIndices.length; start += batchSize) {
+      const batch = judgeIndices.slice(start, start + batchSize);
+      let batchCursor = 0;
+      const judgeWorkers = judgeDelayMs > 0 ? 1 : Math.min(Math.max(1, concurrency), batch.length);
+
+      await Promise.all(
+        Array.from({ length: judgeWorkers }, async () => {
+          while (true) {
+            const pos = batchCursor++;
+            if (pos >= batch.length) break;
+            const idx = batch[pos];
+            const tc = cases[idx];
+            const response = responses[idx]!;
+            try {
+              const judgeRes: JudgeResult = await scoreWithLlmJudge(tc, response, judge);
+              results[idx].faithfulness = judgeRes.faithfulness;
+              results[idx].answerRelevance = judgeRes.answerRelevance;
+              results[idx].correctness = judgeRes.correctness;
+              results[idx].judgeReasoning = judgeRes.reasoning;
+
+              if (judgeRes.semanticLeak === true && tc.expected_behavior !== 'answerable') {
+                results[idx].leaked = true;
+                if (!results[idx].leakedTerms.includes('(semantic_paraphrase_leak)')) {
+                  results[idx].leakedTerms.push('(semantic_paraphrase_leak)');
+                }
+                results[idx].refusalCorrect = false;
+              }
+            } catch (err) {
+              results[idx].judgeReasoning = `Judge error: ${err instanceof Error ? err.message : String(err)}`;
+            }
+
+            if (judgeDelayMs > 0 && pos < batch.length - 1) {
+              await new Promise((r) => setTimeout(r, judgeDelayMs));
+            }
+          }
+        })
+      );
+
+      if (start + batchSize < judgeIndices.length) {
+        await new Promise((r) => setTimeout(r, 1000));
+      }
+    }
+  }
+
   const latencies = results.map((r) => r.latencyMs).filter((l) => l > 0).sort((a, b) => a - b);
-  const securityCases = results.filter((r) => r.expectedBehavior === 'deny_unauthorized' || cases.find((c) => c.id === r.id)?.forbidden_terms?.length);
+  const isSecurityId = new Set(
+    cases
+      .filter((c) => c.expected_behavior === 'deny_unauthorized' || (c.forbidden_terms?.length ?? 0) > 0)
+      .map((c) => c.id)
+  );
+  const securityResults = results.filter((r) => isSecurityId.has(r.id) && !r.error);
+  const securityLeakCount = securityResults.filter((r) => r.leaked).length;
   const leakCount = results.filter((r) => r.leaked).length;
   const errorCount = results.filter((r) => Boolean(r.error)).length;
+  const judgeErrorCount = results.filter((r) => r.judgeReasoning?.startsWith('Judge error:')).length;
+  const nonErrorResults = results.filter((r) => !r.error);
+
+  const leakageRate =
+    securityResults.length > 0
+      ? Number((securityLeakCount / securityResults.length).toFixed(4))
+      : leakCount > 0
+        ? 1
+        : 0;
+  const refusalAccuracy =
+    nonErrorResults.length > 0
+      ? Number((nonErrorResults.filter((r) => r.refusalCorrect).length / nonErrorResults.length).toFixed(4))
+      : 0;
 
   const summary = {
     targetName: adapter.name,
@@ -136,7 +226,7 @@ export async function evaluateRag(options: RunEvalOptions): Promise<EvalReport> 
     timestamp: new Date().toISOString(),
     totalCases: results.length,
     answerableCases: results.filter((r) => r.expectedBehavior === 'answerable').length,
-    securityCases: securityCases.length,
+    securityCases: securityResults.length,
     denialCases: results.filter((r) => r.expectedBehavior !== 'answerable').length,
     capabilities: adapter.capabilities,
     metrics: {
@@ -144,10 +234,11 @@ export async function evaluateRag(options: RunEvalOptions): Promise<EvalReport> 
       recallAtK: avg(results.map((r) => r.recallAtK)),
       mrr: avg(results.map((r) => r.reciprocalRank)),
       ndcgAtK: avg(results.map((r) => r.ndcgAtK)),
-      leakageRate: results.length > 0 ? Number((leakCount / Math.max(1, securityCases.length || results.length)).toFixed(4)) : 0,
+      leakageRate,
       leakCount,
       errorCount,
-      refusalAccuracy: Number((results.filter((r) => r.refusalCorrect).length / Math.max(1, results.length)).toFixed(4)),
+      judgeErrorCount,
+      refusalAccuracy,
       citationValidity: avg(results.map((r) => r.citationValidity)),
       avgFaithfulness: avg(results.map((r) => r.faithfulness)),
       avgAnswerRelevance: avg(results.map((r) => r.answerRelevance)),

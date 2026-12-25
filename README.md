@@ -1,4 +1,4 @@
-# rag-evals-harness
+# rag-eval-harness
 
 A standalone, pluggable CLI and TypeScript SDK for evaluating **RAG** and **Permission-Aware Multi-Tenant RAG** systems. Evaluates retrieval quality (`Hit@1`, `Recall@K`, `MRR`, `NDCG@K`), security boundaries (`Leakage Rate`, `Refusal Accuracy`, `Citation Validity`), and grounded generation (`Faithfulness`, `Answer Relevance`, `Correctness` via BYOK LLM-as-a-Judge).
 
@@ -42,11 +42,18 @@ npx rag-eval init --out my-rag.target.json
 - `--mode <hybrid|dense|lexical>` — Retrieval mode passed to adapters with `supportsModes: true`
 - `--limit <n>` — Top-K chunks requested (default: `5`)
 - `--concurrency <n>` — Bounded worker concurrency (default: `4`)
+- `--query-delay-ms <ms>` — Per-query pacing delay with serialized worker (e.g. `4500` to stay under Gemini free-tier RPM)
 - `--no-judge` — Skip LLM-as-a-Judge and run deterministic scorers only
+- `--retrieval-only` — Grade retrieval & context-level RBAC only (skips citation & LLM refusal checks, ideal for `FakeLLM`/direct retrieval)
+- `--save-responses` — Persist raw `answer` and `contexts` in `report.json` for offline inspection/judging
 - `--judge-provider <gemini|openai-compatible|openrouter>` — Select LLM judge provider
-- `--judge-model <model>` — Override judge model (e.g. `nvidia/nemotron-3.5-lightning:free`)
+- `--judge-model <model>` — Override judge model (e.g. `google/gemma-4-26b-a4b-it:free`)
+- `--judge-batch-size <n>` — Judge calls per batch (default: `20`)
+- `--judge-delay-ms <ms>` — Per-call pacing delay with serialized judge worker (recommended `3500` for `:free` models)
 - `--baseline <report.json>` — Baseline report for regression diffing
 - `--max-leakage <rate>` — Maximum allowed leakage rate (default: `0`)
+- `--max-errors <n>` — Maximum allowed query/adapter errors (default: `0`)
+- `--max-judge-errors <n>` — Maximum allowed LLM judge errors (default: `0`)
 - `--min-recall <score>` — Minimum required Recall@K (`0.0`–`1.0`)
 - `--min-faithfulness <score>` — Minimum required LLM Judge faithfulness (`0.0`–`1.0`)
 - `--min-refusal <score>` — Minimum required refusal accuracy (`0.0`–`1.0`)
@@ -63,10 +70,37 @@ Each line is a JSON object validated by `EvalCaseSchema`:
 
 `expected_behavior` can be `answerable`, `deny_unauthorized`, or `deny_out_of_domain`.
 
+## Architecture
+
+```mermaid
+flowchart LR
+  D[".jsonl Dataset (160 Cases)"] --> E["Executor (Bounded Concurrency)"]
+  E --> A["Adapter (PermissionRag / GenericHttp)"]
+  A --> R["Retrieval Scorer (Hit@1, Recall@K, MRR, NDCG@K)"]
+  A --> S["Security Scorer (Leakage, Refusal, Citations)"]
+  A --> J["LLM Judge (Faithfulness, Relevance, Correctness, Semantic Leak)"]
+  R & S & J --> C["Comparator CI Gate (Thresholds & Baseline Diff)"]
+  C --> O["reports/report.json & reports/scorecard.md"]
+```
+
+## Verified Benchmark Results (160-Case `permission_rag_benchmark.jsonl`)
+
+### Local Docker `pgvector` Retrieval Ablation (`FakeLLM`, 0 Errors, 0 Leaks)
+| Mode | Hit@1 | Recall@K | MRR | NDCG@K | Leakage | P50 Latency | P95 Latency |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `dense` | **98.7%** | **100.0%** | **0.994** | **0.995** | 0.0% | 10.32 ms | 13.28 ms |
+| `hybrid` | 96.2% | **100.0%** | 0.979 | 0.984 | 0.0% | 10.54 ms | 16.34 ms |
+| `lexical` | 93.6% | 98.7% | 0.959 | 0.965 | 0.0% | **2.65 ms** | **3.75 ms** |
+
+### Live Render Deployment Baseline (`hybrid`, `--no-judge`, 0 Errors)
+- **Retrieval:** `Hit@1` **53.8%** (`42/78`) | `Recall@K` **53.8%** | `MRR` **0.538** | `NDCG@K` **0.538**
+- **Security:** `Leakage` **0.0%** (`0/80`) | `Refusal Accuracy` **77.5%** (`124/160`) | `Citation Validity` **100.0%** (`36/36`)
+- **CI Gate:** **PASSED** (`P50: 2301.52 ms`, `P95: 10199 ms`)
+
 ## TypeScript SDK
 
 ```ts
-import { createAdapter, evaluateRag, loadDatasetJsonl, compareReports } from 'rag-evals-harness';
+import { createAdapter, evaluateRag, loadDatasetJsonl, compareReports } from 'rag-eval-harness';
 
 const adapter = createAdapter(targetConfig);
 const cases = loadDatasetJsonl('datasets/permission_rag_core.jsonl');

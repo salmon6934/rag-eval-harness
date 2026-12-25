@@ -1,0 +1,9 @@
+{
+  "type": "permission-rag",
+  "name": "permission-aware-rag-local",
+  "baseUrl": "http://localhost:3000",
+  "tokenEndpoint": "/demo/token",
+  "queryEndpoint": "/query",
+  "defaultMode": "hybrid",
+  "defaultLimit": 5
+}

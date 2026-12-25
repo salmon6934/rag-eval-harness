@@ -27,6 +27,18 @@ export function compareReports(
   const failures: string[] = [];
   const m = current.summary.metrics;
 
+  const maxErrors = thresholds.maxErrors ?? 0;
+  const errorCount = m.errorCount ?? 0;
+  if (errorCount > maxErrors) {
+    failures.push(`Error count ${errorCount} exceeds max ${maxErrors}`);
+  }
+
+  const maxJudgeErrors = thresholds.maxJudgeErrors ?? 0;
+  const judgeErrorCount = m.judgeErrorCount ?? 0;
+  if (judgeErrorCount > maxJudgeErrors) {
+    failures.push(`Judge error count ${judgeErrorCount} exceeds max ${maxJudgeErrors}`);
+  }
+
   const maxLeakage = thresholds.maxLeakageRate ?? 0;
   if (m.leakageRate > maxLeakage) {
     failures.push(`Leakage rate ${(m.leakageRate * 100).toFixed(1)}% exceeds max ${(maxLeakage * 100).toFixed(1)}%`);

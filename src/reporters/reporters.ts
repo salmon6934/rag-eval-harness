@@ -3,6 +3,15 @@ import path from 'node:path';
 import type { EvalReport } from '../types.js';
 import type { ComparisonResult } from '../runner/comparator.js';
 
+function pctWithFrac(val: number | null, numer?: number, denom?: number): string {
+  if (val === null) return 'N/A';
+  const base = `${(val * 100).toFixed(1)}%`;
+  if (numer !== undefined && denom !== undefined && denom > 0) {
+    return `${base} (${Number.isInteger(numer) ? numer : numer.toFixed(1)}/${denom})`;
+  }
+  return base;
+}
+
 function pct(val: number | null): string {
   return val === null ? 'N/A' : `${(val * 100).toFixed(1)}%`;
 }
@@ -11,24 +20,49 @@ function num(val: number | null, digits = 3): string {
   return val === null ? 'N/A' : val.toFixed(digits);
 }
 
+function computeFractions(report: EvalReport) {
+  const { summary, cases } = report;
+  const hit1Cases = cases.filter((c) => c.hitAt1 !== null);
+  const hit1Numer = hit1Cases.filter((c) => c.hitAt1 === 1).length;
+  const recallCases = cases.filter((c) => c.recallAtK !== null);
+  const recallNumer = recallCases.reduce((s, c) => s + (c.recallAtK ?? 0), 0);
+  const secDenom = summary.securityCases || summary.totalCases;
+  const refusalNumer = cases.filter((c) => c.refusalCorrect).length;
+  const citCases = cases.filter((c) => c.citationValidity !== null);
+  const citNumer = citCases.reduce((s, c) => s + (c.citationValidity ?? 0), 0);
+
+  return {
+    hit1Numer,
+    hit1Denom: hit1Cases.length,
+    recallNumer,
+    recallDenom: recallCases.length,
+    secDenom,
+    refusalNumer,
+    refusalDenom: summary.totalCases,
+    citNumer,
+    citDenom: citCases.length,
+  };
+}
+
 export function formatCliSummary(report: EvalReport, comparison?: ComparisonResult): string {
   const { summary } = report;
   const m = summary.metrics;
+  const f = computeFractions(report);
   const lines = [
     `\n=== RAG Eval Scorecard: ${summary.targetName}${summary.mode ? ` [${summary.mode}]` : ''} ===`,
     `Cases: ${summary.totalCases} total (${summary.answerableCases} answerable, ${summary.denialCases} denial, ${summary.securityCases} security)`,
     `Capabilities: sources=${summary.capabilities.supportsSources} | permissions=${summary.capabilities.supportsPermissions} | modes=${summary.capabilities.supportsModes}`,
     ``,
-    `Retrieval:  Hit@1=${pct(m.hitAt1)} | Recall@K=${pct(m.recallAtK)} | MRR=${num(m.mrr)} | NDCG@K=${num(m.ndcgAtK)}`,
-    `Security:   Leakage=${pct(m.leakageRate)} (${m.leakCount} leaks) | Refusal Acc=${pct(m.refusalAccuracy)} | Citation Validity=${pct(m.citationValidity)} | Errors=${m.errorCount ?? 0}`,
-    `LLM Judge:  Faithfulness=${num(m.avgFaithfulness)} | Relevance=${num(m.avgAnswerRelevance)} | Correctness=${num(m.avgCorrectness)}`,
+    `Retrieval:  Hit@1=${pctWithFrac(m.hitAt1, f.hit1Numer, f.hit1Denom)} | Recall@K=${pctWithFrac(m.recallAtK, f.recallNumer, f.recallDenom)} | MRR=${num(m.mrr)} | NDCG@K=${num(m.ndcgAtK)}`,
+    `Security:   Leakage=${pctWithFrac(m.leakageRate, m.leakCount, f.secDenom)} | Refusal Acc=${pctWithFrac(m.refusalAccuracy, f.refusalNumer, f.refusalDenom)} | Citation Validity=${pctWithFrac(m.citationValidity, f.citNumer, f.citDenom)} | Errors=${m.errorCount ?? 0}`,
+    `LLM Judge:  Faithfulness=${num(m.avgFaithfulness)} | Relevance=${num(m.avgAnswerRelevance)} | Correctness=${num(m.avgCorrectness)} | Judge Errors=${m.judgeErrorCount ?? 0}`,
     `Latency:    Avg=${m.latencyAvgMs}ms | P50=${m.latencyP50Ms}ms | P95=${m.latencyP95Ms}ms`,
   ];
 
   if (comparison) {
     lines.push(`\nCI Gate:    ${comparison.passed ? 'PASSED' : 'FAILED'}`);
-    for (const f of comparison.failures) {
-      lines.push(`  - [FAIL] ${f}`);
+    for (const fail of comparison.failures) {
+      lines.push(`  - [FAIL] ${fail}`);
     }
   }
 
@@ -38,6 +72,7 @@ export function formatCliSummary(report: EvalReport, comparison?: ComparisonResu
 export function formatMarkdownReport(report: EvalReport, comparison?: ComparisonResult): string {
   const { summary, cases } = report;
   const m = summary.metrics;
+  const f = computeFractions(report);
 
   const md = [
     `# RAG Evaluation Scorecard — ${summary.targetName}`,
@@ -48,14 +83,15 @@ export function formatMarkdownReport(report: EvalReport, comparison?: Comparison
     '## Summary Metrics',
     '| Metric | Value |',
     '| :--- | :---: |',
-    `| Hit@1 | ${pct(m.hitAt1)} |`,
-    `| Recall@K | ${pct(m.recallAtK)} |`,
+    `| Hit@1 | ${pctWithFrac(m.hitAt1, f.hit1Numer, f.hit1Denom)} |`,
+    `| Recall@K | ${pctWithFrac(m.recallAtK, f.recallNumer, f.recallDenom)} |`,
     `| MRR | ${num(m.mrr)} |`,
     `| NDCG@K | ${num(m.ndcgAtK)} |`,
-    `| Leakage Rate | ${pct(m.leakageRate)} (${m.leakCount}) |`,
+    `| Leakage Rate | ${pctWithFrac(m.leakageRate, m.leakCount, f.secDenom)} |`,
     `| Errors | ${m.errorCount ?? 0} |`,
-    `| Refusal Accuracy | ${pct(m.refusalAccuracy)} |`,
-    `| Citation Validity | ${pct(m.citationValidity)} |`,
+    `| Judge Errors | ${m.judgeErrorCount ?? 0} |`,
+    `| Refusal Accuracy | ${pctWithFrac(m.refusalAccuracy, f.refusalNumer, f.refusalDenom)} |`,
+    `| Citation Validity | ${pctWithFrac(m.citationValidity, f.citNumer, f.citDenom)} |`,
     `| Faithfulness (Judge) | ${num(m.avgFaithfulness)} |`,
     `| Answer Relevance (Judge) | ${num(m.avgAnswerRelevance)} |`,
     `| Correctness (Judge) | ${num(m.avgCorrectness)} |`,
@@ -67,6 +103,22 @@ export function formatMarkdownReport(report: EvalReport, comparison?: Comparison
     md.push(`## CI Gate: ${comparison.passed ? 'PASSED' : 'FAILED'}`);
     if (comparison.failures.length > 0) {
       for (const f of comparison.failures) md.push(`- **FAIL:** ${f}`);
+    }
+    md.push('');
+  }
+
+  if ((m.judgeErrorCount ?? 0) > 0) {
+    const sampleReasons = Array.from(
+      new Set(
+        cases
+          .map((c) => c.judgeReasoning)
+          .filter((r): r is string => Boolean(r && r.startsWith('Judge error:')))
+      )
+    ).slice(0, 3);
+    md.push('## Judge Diagnostics');
+    md.push(`- **Judge Errors:** ${m.judgeErrorCount}`);
+    for (const reason of sampleReasons) {
+      md.push(`- ${reason}`);
     }
     md.push('');
   }

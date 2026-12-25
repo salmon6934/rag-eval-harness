@@ -70,13 +70,68 @@ function resolveJudgeConfig(flags: Record<string, string | boolean>): JudgeConfi
     if (!process.env.OPENROUTER_API_KEY) return null;
     return {
       provider: 'openai-compatible',
-      model: modelFlag ?? 'nvidia/nemotron-3.5-lightning:free',
+      model: modelFlag ?? 'google/gemma-4-26b-a4b-it:free',
       apiKey: process.env.OPENROUTER_API_KEY,
       baseUrl: process.env.OPENAI_BASE_URL ?? 'https://openrouter.ai/api/v1',
     };
   }
 
   return null; // Gracefully degrade to deterministic-only scoring when no key is provided
+}
+
+const COMMAND_FLAGS: Record<string, Set<string>> = {
+  init: new Set(['out', 'help', 'h']),
+  run: new Set([
+    'config',
+    'dataset',
+    'mode',
+    'limit',
+    'concurrency',
+    'query-delay-ms',
+    'no-judge',
+    'retrieval-only',
+    'save-responses',
+    'judge-provider',
+    'judge-model',
+    'judge-batch-size',
+    'judge-delay-ms',
+    'baseline',
+    'out',
+    'max-leakage',
+    'max-errors',
+    'max-judge-errors',
+    'min-recall',
+    'min-faithfulness',
+    'min-refusal',
+    'max-regression',
+    'help',
+    'h',
+  ]),
+  compare: new Set([
+    'baseline',
+    'current',
+    'max-leakage',
+    'max-errors',
+    'max-judge-errors',
+    'min-recall',
+    'min-faithfulness',
+    'min-refusal',
+    'max-regression',
+    'help',
+    'h',
+  ]),
+  generate: new Set(['docs', 'out', 'max-docs', 'judge-provider', 'judge-model', 'help', 'h']),
+};
+
+function validateFlags(command: string, flags: Record<string, string | boolean>) {
+  const allowed = COMMAND_FLAGS[command];
+  if (!allowed) return;
+  for (const key of Object.keys(flags)) {
+    if (!allowed.has(key)) {
+      console.error(`Unknown flag --${key} for command "${command}".`);
+      process.exit(1);
+    }
+  }
 }
 
 function buildThresholds(flags: Record<string, string | boolean>): CiThresholds {
@@ -87,6 +142,8 @@ function buildThresholds(flags: Record<string, string | boolean>): CiThresholds 
 
   return {
     maxLeakageRate: numFlag('max-leakage') ?? 0,
+    maxErrors: numFlag('max-errors') ?? 0,
+    maxJudgeErrors: numFlag('max-judge-errors') ?? 0,
     minRecallAtK: numFlag('min-recall'),
     minFaithfulness: numFlag('min-faithfulness'),
     minRefusalAccuracy: numFlag('min-refusal'),
@@ -97,6 +154,26 @@ function buildThresholds(flags: Record<string, string | boolean>): CiThresholds 
 async function main() {
   loadEnvFiles();
   const { command, flags } = parseArgs(process.argv);
+
+  if (command === '--version' || command === '-v' || flags.version) {
+    const pkgPath = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Z]:)/, '$1')), '../package.json');
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version?: string };
+    console.log(pkg.version ?? '0.1.0');
+    return;
+  }
+
+  if (command === '--help' || command === '-h' || command === 'help' || flags.help) {
+    console.log(`rag-eval CLI
+
+Commands:
+  init       Scaffold a generic HTTP target config (rag-eval.target.json)
+  run        Run an eval dataset against any configured RAG target
+  compare    Compare a current report.json against a baseline.json for CI gating
+  generate   Auto-generate a JSONL eval dataset from a folder of .md/.txt docs`);
+    return;
+  }
+
+  validateFlags(command, flags);
 
   if (command === 'init') {
     const outPath = path.resolve(typeof flags.out === 'string' ? flags.out : 'rag-eval.target.json');
@@ -124,9 +201,10 @@ async function main() {
 
   if (command === 'run') {
     const configPath = typeof flags.config === 'string' ? flags.config : '';
-    const datasetPath = typeof flags.dataset === 'string' ? flags.dataset : '';
-    if (!configPath || !datasetPath) {
-      console.error('Usage: rag-eval run --config <target.json> --dataset <evals.jsonl> [--mode hybrid] [--no-judge] [--baseline report.json] [--out reports/]');
+    const datasetPath =
+      typeof flags.dataset === 'string' ? flags.dataset : 'datasets/permission_rag_benchmark.jsonl';
+    if (!configPath) {
+      console.error('Usage: rag-eval run --config <target.json> [--dataset <evals.jsonl>] [--mode hybrid] [--no-judge] [--judge-batch-size 20] [--baseline report.json] [--out reports/]');
       process.exit(1);
     }
 
@@ -136,13 +214,33 @@ async function main() {
     const mode = typeof flags.mode === 'string' ? flags.mode : undefined;
     const limit = typeof flags.limit === 'string' ? Number(flags.limit) : undefined;
     const concurrency = typeof flags.concurrency === 'string' ? Number(flags.concurrency) : 4;
-    const judge = resolveJudgeConfig(flags);
+    const queryDelayMs =
+      typeof flags['query-delay-ms'] === 'string' ? Number(flags['query-delay-ms']) : 0;
+    const judgeBatchSize =
+      typeof flags['judge-batch-size'] === 'string' ? Number(flags['judge-batch-size']) : 20;
+    const judgeDelayMs =
+      typeof flags['judge-delay-ms'] === 'string' ? Number(flags['judge-delay-ms']) : 0;
+    const retrievalOnly = Boolean(flags['retrieval-only']);
+    const saveResponses = Boolean(flags['save-responses']);
+    const judge = retrievalOnly ? null : resolveJudgeConfig(flags);
 
-    if (!judge && !flags['no-judge']) {
+    if (!judge && !flags['no-judge'] && !retrievalOnly) {
       console.log('Note: No GEMINI_API_KEY, OPENAI_API_KEY, or OPENROUTER_API_KEY found; running deterministic scorers only.');
     }
 
-    const report = await evaluateRag({ adapter, cases, mode, limit, concurrency, judge });
+    const report = await evaluateRag({
+      adapter,
+      cases,
+      mode,
+      limit,
+      concurrency,
+      queryDelayMs,
+      judge,
+      judgeBatchSize,
+      judgeDelayMs,
+      retrievalOnly,
+      saveResponses,
+    });
 
     let baseline: EvalReport | null = null;
     if (typeof flags.baseline === 'string') {

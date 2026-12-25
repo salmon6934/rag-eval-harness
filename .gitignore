@@ -4,3 +4,13 @@ dist/
 src/.env
 *.log
 .DS_Store
+critical_analysis.md
+final_audit.md
+tasks.md
+FINAL_CHECKLIST.md
+FINAL_PROJECT_REPORT.md
+PROJECT_SHOWCASE.md
+sample_docs/
+reports/local-*/
+reports/e2e-judge/
+reports/*/
